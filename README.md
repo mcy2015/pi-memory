@@ -279,6 +279,9 @@ Run the `memory_status` tool first — it reports most of these at a glance.
 # Unit tests (no LLM, no qmd — fast, deterministic). Requires Bun.
 npm test
 
+# qmd process-tree cleanup under Node, the runtime pi uses (the unit suite runs on Bun)
+npx tsx test/qmd-process-tree.node.mts
+
 # End-to-end tests (requires pi + API key, optionally qmd)
 npm run test:e2e
 
