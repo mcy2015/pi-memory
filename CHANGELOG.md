@@ -6,6 +6,39 @@ follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+Changes in this fork (mcy2015) that let qmd run without any local model.
+
+### Added
+
+- Typed query documents for `semantic` and `deep` search: `semantic` runs
+  `qmd query 'vec: …' --no-rerank`, `deep` runs `qmd query $'lex: …\nvec: …'
+  --no-rerank` (BM25 + vectors, RRF fusion). Neither touches qmd's local
+  query-expansion or rerank model, which is what makes them work with qmd's
+  remote embeddings (`models.embed: http://host/v1#model-id`, qmd >= 2.9.0).
+  `PI_MEMORY_QMD_LOCAL_MODELS=1` restores upstream's `vsearch` and free-text
+  `query`.
+- On macOS, qmd children receive `LMSTUDIO_API_TOKEN` from the keychain item
+  `lmstudio-api-token` when the variable is not already set, so a token kept in
+  the keychain reaches `models.embedOptions.apiKeyEnv` without touching the
+  environment pi is launched from.
+
+### Changed
+
+- `semantic` and `deep` no longer expand or rerank the query by default; a
+  `memory_search` with a blank query fails with `empty query` instead of
+  handing qmd an untyped document.
+- qmd commands run through `spawn` in their own process group rather than
+  `execFile`, which drops `detached` and signals only the launcher on timeout.
+
+### Fixed
+
+- A qmd call that timed out, overflowed its output buffer, or was abandoned by
+  the `memory_status` probe left qmd's worker process running for good: qmd's
+  launcher (`bin/qmd`) starts the real CLI as a child and forwards only its
+  exit, so the signal never reached it. The whole process group now gets
+  SIGTERM, then SIGKILL after a grace period, and session shutdown terminates
+  qmd calls still in flight.
+
 ## [0.4.2] — 2026-08-10
 
 ### Added

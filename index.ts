@@ -23,10 +23,11 @@
  *   - MEMORY.md + SCRATCHPAD.md + today's + yesterday's daily logs injected into every turn
  */
 
-import { type ExecFileOptions, execFile } from "node:child_process";
+import { type ChildProcess, type ExecFileOptions, execFile, execFileSync, spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import type { Readable } from "node:stream";
 import { type Message, StringEnum, Type } from "@earendil-works/pi-ai";
 import { complete } from "@earendil-works/pi-ai/compat";
 import {
@@ -946,10 +947,232 @@ export function buildQmdSpawn(
 	return { file: "node", args: [qmdJsPath, ...args] };
 }
 
-export function buildQmdEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+const LMSTUDIO_TOKEN_SERVICE = "lmstudio-api-token";
+const LMSTUDIO_TOKEN_ENV = "LMSTUDIO_API_TOKEN";
+// A missing keychain item is looked up again after a while, so a token created
+// mid-session needs no restart; a found one is reused for the rest of it.
+const KEYCHAIN_NEGATIVE_TTL_MS = 5 * 60 * 1000;
+const KEYCHAIN_READ_TIMEOUT_MS = 3_000;
+let keychainToken: { value: string | null; checkedAt: number } | null = null;
+
+/**
+ * The LM Studio API token that other pi extensions keep in the macOS keychain
+ * (generic password, service `lmstudio-api-token`), or null. qmd reads remote
+ * credentials from the environment only (`models.embedOptions.apiKeyEnv`), so
+ * a token that lives in the keychain never reaches it without this.
+ */
+function readLmStudioTokenFromKeychain(): string | null {
+	if (process.platform !== "darwin") return null;
+	if (keychainToken?.value) return keychainToken.value;
+	if (keychainToken && Date.now() - keychainToken.checkedAt < KEYCHAIN_NEGATIVE_TTL_MS) return null;
+	let value: string | null = null;
+	try {
+		const output = execFileSync("/usr/bin/security", ["find-generic-password", "-s", LMSTUDIO_TOKEN_SERVICE, "-w"], {
+			encoding: "utf-8",
+			timeout: KEYCHAIN_READ_TIMEOUT_MS,
+			stdio: ["ignore", "pipe", "ignore"],
+		});
+		const candidate = output.trim();
+		value = candidate || null;
+	} catch {
+		// no such item, a locked keychain, or a prompt nobody answered
+	}
+	keychainToken = { value, checkedAt: Date.now() };
+	return value;
+}
+
+export function buildQmdEnv(
+	env: NodeJS.ProcessEnv = process.env,
+	readToken: () => string | null = readLmStudioTokenFromKeychain,
+): NodeJS.ProcessEnv {
 	const qmdEnv: NodeJS.ProcessEnv = { ...env, NO_COLOR: "1" };
 	delete qmdEnv.FORCE_COLOR;
+	if (!qmdEnv[LMSTUDIO_TOKEN_ENV]) {
+		let token: string | null = null;
+		try {
+			token = readToken();
+		} catch {
+			// a credential source that fails is the same as one that is empty
+		}
+		// qmd accepts only printable, space-free credentials; anything else is not a token.
+		if (token && /^[\x21-\x7e]+$/.test(token)) qmdEnv[LMSTUDIO_TOKEN_ENV] = token;
+	}
 	return qmdEnv;
+}
+
+/** How long a qmd process tree gets between SIGTERM and SIGKILL. */
+let qmdKillGraceMs = 5_000;
+const inflightQmd = new Set<ChildProcess>();
+
+/** Override the SIGTERM→SIGKILL grace period (for testing). */
+export function _setQmdKillGraceMsForTest(ms: number) {
+	qmdKillGraceMs = ms;
+}
+
+/**
+ * Signal a process group; true when it still existed to receive the signal.
+ * Goes through /bin/kill rather than process.kill(-pgid): Bun's rejects
+ * negative pids, and the unit tests run on Bun.
+ */
+function signalProcessGroup(pgid: number, signal: NodeJS.Signals | 0): boolean {
+	const result = spawnSync("/bin/kill", [`-${signal}`, "--", String(-pgid)], { stdio: "ignore", timeout: 3_000 });
+	if (!result.error) return result.status === 0;
+	// No /bin/kill here (NixOS, minimal containers): fall back to the native call.
+	try {
+		process.kill(-pgid, signal);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+function signalQmdTree(child: ChildProcess, signal: NodeJS.Signals | 0): boolean {
+	const pid = child.pid;
+	if (pid === undefined) return false;
+	// qmd children lead their own process group (see execFileQmd), so one signal
+	// reaches the launcher and everything it started. Windows reaches node directly.
+	if (process.platform === "win32") {
+		if (signal === 0) return child.exitCode === null && child.signalCode === null;
+		try {
+			child.kill(signal);
+			return true;
+		} catch {
+			return false;
+		}
+	}
+	return signalProcessGroup(pid, signal);
+}
+
+/**
+ * Terminate a qmd launcher and every process it started. SIGTERM first — the
+ * qmd CLI exits on it at once — then SIGKILL, in case a native call never
+ * returns to the event loop that would run the handler.
+ */
+export function terminateQmdProcess(child: ChildProcess): void {
+	inflightQmd.delete(child);
+	signalQmdTree(child, "SIGTERM");
+	const escalation = setTimeout(() => {
+		if (signalQmdTree(child, 0)) signalQmdTree(child, "SIGKILL");
+	}, qmdKillGraceMs);
+	escalation.unref?.();
+}
+
+/** Terminate every qmd process tree this session started and is still tracking. */
+export function terminateInflightQmd(): number {
+	const children = [...inflightQmd];
+	for (const child of children) terminateQmdProcess(child);
+	return children.length;
+}
+
+const DEFAULT_MAX_BUFFER = 1024 * 1024;
+/** What execFile hands its callback when a qmd command ends badly. */
+type QmdExecError = Error & {
+	code: number | null;
+	signal: NodeJS.Signals | null;
+	killed: boolean;
+	stdout: string;
+	stderr: string;
+};
+
+/**
+ * execFile for qmd, on top of spawn. execFile is not enough here: it drops
+ * `detached`, and its timeout signals the launcher only — qmd's (bin/qmd) starts
+ * the real CLI as a child and forwards just its exit, so a launcher killed on
+ * timeout leaves that worker running for good. The child leads its own process
+ * group instead, and the timeout takes the whole group down.
+ */
+function execFileQmd(
+	file: string,
+	args: string[],
+	options: ExecFileOptions,
+	callback: (err: QmdExecError | null, stdout: string, stderr: string) => void,
+): ChildProcess {
+	const child = spawn(file, args, {
+		cwd: options.cwd,
+		env: options.env,
+		windowsHide: options.windowsHide,
+		...(process.platform === "win32" ? {} : { detached: true }),
+	});
+	inflightQmd.add(child);
+
+	const maxBuffer = options.maxBuffer ?? DEFAULT_MAX_BUFFER;
+	let exited = false;
+	child.once("exit", () => {
+		exited = true;
+	});
+	let timedOut = false;
+	let overflow: "stdout" | "stderr" | null = null;
+	let killTimer: ReturnType<typeof setTimeout> | undefined;
+	if (typeof options.timeout === "number" && options.timeout > 0) {
+		killTimer = setTimeout(() => {
+			// The launcher may have exited already while a worker it started still
+			// holds the pipes open: that command did not time out, the leftover goes.
+			if (!exited) timedOut = true;
+			terminateQmdProcess(child);
+		}, options.timeout);
+		killTimer.unref?.();
+	}
+
+	// Collects a stream as UTF-8 text; on buffer overflow the command is terminated.
+	const collect = (stream: Readable, which: "stdout" | "stderr") => {
+		let text = "";
+		let bytes = 0;
+		stream.setEncoding("utf8");
+		stream.on("data", (chunk: string) => {
+			if (overflow) return;
+			bytes += Buffer.byteLength(chunk);
+			if (bytes > maxBuffer) {
+				overflow = which;
+				terminateQmdProcess(child);
+				return;
+			}
+			text += chunk;
+		});
+		return () => text;
+	};
+	const stdoutOf = collect(child.stdout, "stdout");
+	const stderrOf = collect(child.stderr, "stderr");
+
+	let settled = false;
+	child.once("error", (err) => {
+		if (settled) return;
+		settled = true;
+		if (killTimer) clearTimeout(killTimer);
+		inflightQmd.delete(child);
+		callback(
+			Object.assign(err, { code: null, signal: null, killed: false, stdout: "", stderr: "" }) as QmdExecError,
+			"",
+			"",
+		);
+	});
+	child.once("close", (code, signal) => {
+		if (settled) return;
+		settled = true;
+		if (killTimer) clearTimeout(killTimer);
+		inflightQmd.delete(child);
+		const stdout = stdoutOf();
+		const stderr = stderrOf();
+		if (timedOut || overflow || code !== 0) {
+			const outcome = timedOut
+				? "timed out"
+				: overflow
+					? `${overflow} maxBuffer length exceeded`
+					: code !== null
+						? `exit code ${code}`
+						: `signal ${String(signal)}`;
+			const err = new Error(`Command failed: ${file} ${args.join(" ")} (${outcome})`) as QmdExecError;
+			err.code = code;
+			err.signal = signal;
+			// `killed` means we ended it ourselves, as in execFile.
+			err.killed = timedOut || overflow !== null;
+			err.stdout = stdout;
+			err.stderr = stderr;
+			callback(err, stdout, stderr);
+			return;
+		}
+		callback(null, stdout, stderr);
+	});
+	return child;
 }
 
 const execFileWithQmdOptions: ExecFileFn = ((
@@ -958,10 +1181,15 @@ const execFileWithQmdOptions: ExecFileFn = ((
 	options: ExecFileOptions,
 	callback: (...args: any[]) => void,
 ) => {
-	const qmdJs = process.platform === "win32" && isQmdCommand(file) ? resolveQmdJsPath() : null;
+	if (!isQmdCommand(file)) return execFile(file, args ?? [], options, callback as any);
+	const qmdJs = process.platform === "win32" ? resolveQmdJsPath() : null;
 	const spawn = buildQmdSpawn(file, args ?? [], process.platform, qmdJs);
-	const execOptions = isQmdCommand(file) ? { ...options, env: buildQmdEnv(options.env ?? process.env) } : options;
-	return execFile(spawn.file, spawn.args, execOptions, callback as any);
+	return execFileQmd(
+		spawn.file,
+		spawn.args,
+		{ ...options, env: buildQmdEnv(options.env ?? process.env) },
+		callback as any,
+	);
 }) as ExecFileFn;
 
 let execFileFn: ExecFileFn = execFileWithQmdOptions;
@@ -1313,14 +1541,52 @@ function parseQmdJson(stdout: string): unknown {
 	return JSON.parse(jsonText);
 }
 
+/** Whether semantic/deep go through qmd's local query-expansion and rerank models. */
+export function usesLocalQmdModels(env: NodeJS.ProcessEnv = process.env): boolean {
+	return env.PI_MEMORY_QMD_LOCAL_MODELS === "1";
+}
+
+/** One line of a typed query document: a line break would make the rest untyped. */
+function toQueryLine(text: string): string {
+	return text.replace(/\s*[\r\n]+\s*/g, " ").trim();
+}
+
+/**
+ * Map a memory_search mode onto a qmd subcommand and its argv.
+ *
+ * `vsearch` and free-text `query` always run qmd's local query-expansion model
+ * (the free-text query its reranker too), and qmd stalls on downloading a model
+ * it cannot get instead of failing. So by default semantic and deep are typed
+ * query documents, which go straight to FTS + vectors: `vec:` alone for
+ * semantic, `lex:` + `vec:` (RRF fusion) for deep, reranking off. This is the
+ * only form of semantic search that works with qmd's remote embeddings
+ * (`models.embed: http://host/v1#model-id`, qmd >= 2.9.0). Set
+ * PI_MEMORY_QMD_LOCAL_MODELS=1 to keep qmd's expansion and rerank pipeline.
+ */
+export function buildQmdSearchArgs(
+	mode: "keyword" | "semantic" | "deep",
+	query: string,
+	limit: number,
+	localModels: boolean,
+): { subcommand: string; args: string[] } {
+	const output = ["--json", "-c", "pi-memory", "-n", String(limit)];
+	if (localModels || mode === "keyword") {
+		const subcommand = mode === "keyword" ? "search" : mode === "semantic" ? "vsearch" : "query";
+		return { subcommand, args: [subcommand, ...output, query] };
+	}
+	const line = toQueryLine(query);
+	const document = mode === "semantic" ? `vec: ${line}` : `lex: ${line}\nvec: ${line}`;
+	return { subcommand: "query", args: ["query", "--no-rerank", ...output, document] };
+}
+
 export function runQmdSearch(
 	mode: "keyword" | "semantic" | "deep",
 	query: string,
 	limit: number,
 	timeoutOverrideMs?: number,
 ): Promise<{ results: QmdSearchResult[]; stderr: string }> {
-	const subcommand = mode === "keyword" ? "search" : mode === "semantic" ? "vsearch" : "query";
-	const args = [subcommand, "--json", "-c", "pi-memory", "-n", String(limit), query];
+	if (!query.trim()) return Promise.reject(new Error("empty query"));
+	const { args } = buildQmdSearchArgs(mode, query, limit, usesLocalQmdModels());
 	const timeoutMs = timeoutOverrideMs ?? getQmdSearchTimeoutMs();
 
 	return new Promise((resolve, reject) => {
@@ -1500,6 +1766,11 @@ export default function (pi: ExtensionAPI) {
 	// --- session_shutdown: write exit summary + clean up timer ---
 	pi.on("session_shutdown", async (event, ctx) => {
 		const shutdownReason = (event as { reason?: string }).reason;
+
+		// A qmd update or embed still running here would outlive the session as a
+		// detached process group; the next session_start catch-up embed redoes
+		// whatever this cuts short.
+		terminateInflightQmd();
 
 		if (terminalInputUnsubscribe) {
 			terminalInputUnsubscribe();

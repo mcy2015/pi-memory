@@ -23,8 +23,10 @@ import {
 	_setBaseDir,
 	_setExecFileForTest,
 	_setQmdAvailable,
+	_setQmdKillGraceMsForTest,
 	buildMemoryContext,
 	buildQmdEnv,
+	buildQmdSearchArgs,
 	buildQmdSpawn,
 	clampSearchLimit,
 	dailyPath,
@@ -54,6 +56,7 @@ import {
 	serializeScratchpad,
 	shortSessionId,
 	todayStr,
+	usesLocalQmdModels,
 	yesterdayStr,
 } from "../index.js";
 
@@ -1261,6 +1264,280 @@ describe("getQmdSearchTimeoutMs", () => {
 		expect(getQmdSearchTimeoutMs({ PI_MEMORY_QMD_SEARCH_TIMEOUT_MS: "0" })).toBe(60_000);
 		expect(getQmdSearchTimeoutMs({ PI_MEMORY_QMD_SEARCH_TIMEOUT_MS: "invalid" })).toBe(60_000);
 	});
+});
+
+describe("buildQmdSearchArgs", () => {
+	test("keyword search stays a plain FTS query", () => {
+		expect(buildQmdSearchArgs("keyword", "qmd 孤儿", 5, false)).toEqual({
+			subcommand: "search",
+			args: ["search", "--json", "-c", "pi-memory", "-n", "5", "qmd 孤儿"],
+		});
+	});
+
+	test("semantic search is a typed vec query that needs no local model", () => {
+		expect(buildQmdSearchArgs("semantic", "embedding 模型", 3, false)).toEqual({
+			subcommand: "query",
+			args: ["query", "--no-rerank", "--json", "-c", "pi-memory", "-n", "3", "vec: embedding 模型"],
+		});
+	});
+
+	test("deep search fuses lexical and vector lines without local models", () => {
+		const out = buildQmdSearchArgs("deep", "qmd 超时", 5, false);
+		expect(out.subcommand).toBe("query");
+		expect(out.args).toEqual([
+			"query",
+			"--no-rerank",
+			"--json",
+			"-c",
+			"pi-memory",
+			"-n",
+			"5",
+			"lex: qmd 超时\nvec: qmd 超时",
+		]);
+	});
+
+	test("collapses line breaks so every line of the query document stays typed", () => {
+		const out = buildQmdSearchArgs("deep", "first\r\nsecond\n\nvec: injected", 5, false);
+		expect(out.args.at(-1)).toBe("lex: first second vec: injected\nvec: first second vec: injected");
+	});
+
+	test("keeps qmd's expansion and rerank pipeline when local models are enabled", () => {
+		expect(buildQmdSearchArgs("semantic", "x", 5, true)).toEqual({
+			subcommand: "vsearch",
+			args: ["vsearch", "--json", "-c", "pi-memory", "-n", "5", "x"],
+		});
+		expect(buildQmdSearchArgs("deep", "a\nb", 5, true).args).toEqual([
+			"query",
+			"--json",
+			"-c",
+			"pi-memory",
+			"-n",
+			"5",
+			"a\nb",
+		]);
+	});
+});
+
+describe("usesLocalQmdModels", () => {
+	test("is off unless PI_MEMORY_QMD_LOCAL_MODELS=1", () => {
+		expect(usesLocalQmdModels({})).toBe(false);
+		expect(usesLocalQmdModels({ PI_MEMORY_QMD_LOCAL_MODELS: "1" })).toBe(true);
+		expect(usesLocalQmdModels({ PI_MEMORY_QMD_LOCAL_MODELS: "true" })).toBe(false);
+	});
+});
+
+describe("runQmdSearch without local qmd models", () => {
+	const ENV_KEY = "PI_MEMORY_QMD_LOCAL_MODELS";
+	let previous: string | undefined;
+
+	beforeEach(() => {
+		previous = process.env[ENV_KEY];
+		delete process.env[ENV_KEY];
+	});
+
+	afterEach(() => {
+		_resetExecFileForTest();
+		if (previous === undefined) delete process.env[ENV_KEY];
+		else process.env[ENV_KEY] = previous;
+	});
+
+	function captureExec(seen: { file: string; args: string[] }) {
+		_setExecFileForTest(((file: string, args: string[], _opts: any, cb: any) => {
+			seen.file = file;
+			seen.args = [...(args ?? [])];
+			cb(null, "[]", "");
+		}) as any);
+	}
+
+	test("runs a semantic search as a typed vec query with reranking off", async () => {
+		const seen = { file: "", args: [] as string[] };
+		captureExec(seen);
+
+		const { results } = await runQmdSearch("semantic", "记忆 搜索", 4);
+
+		expect(results).toEqual([]);
+		expect(seen.file).toBe("qmd");
+		expect(seen.args).toEqual(["query", "--no-rerank", "--json", "-c", "pi-memory", "-n", "4", "vec: 记忆 搜索"]);
+	});
+
+	test("refuses a blank query instead of handing qmd an untyped document", async () => {
+		const seen = { file: "", args: [] as string[] };
+		captureExec(seen);
+
+		await expect(runQmdSearch("semantic", " \n ", 4)).rejects.toThrow("empty query");
+
+		expect(seen.args).toEqual([]);
+	});
+
+	test("PI_MEMORY_QMD_LOCAL_MODELS=1 restores vsearch and the free-text query", async () => {
+		process.env[ENV_KEY] = "1";
+		const seen = { file: "", args: [] as string[] };
+		captureExec(seen);
+
+		await runQmdSearch("semantic", "记忆", 4);
+		expect(seen.args).toEqual(["vsearch", "--json", "-c", "pi-memory", "-n", "4", "记忆"]);
+
+		await runQmdSearch("deep", "记忆", 4);
+		expect(seen.args).toEqual(["query", "--json", "-c", "pi-memory", "-n", "4", "记忆"]);
+	});
+});
+
+describe("buildQmdEnv LM Studio credential passthrough", () => {
+	test("injects the token read from the keychain for qmd children", () => {
+		const env = buildQmdEnv({ PATH: "bin" }, () => "tok_123");
+
+		expect(env.LMSTUDIO_API_TOKEN).toBe("tok_123");
+		expect(env.NO_COLOR).toBe("1");
+	});
+
+	test("lets an explicit environment token win", () => {
+		const env = buildQmdEnv({ PATH: "bin", LMSTUDIO_API_TOKEN: "from-env" }, () => "tok_123");
+
+		expect(env.LMSTUDIO_API_TOKEN).toBe("from-env");
+	});
+
+	test("adds nothing when the keychain has no usable token", () => {
+		expect(buildQmdEnv({ PATH: "bin" }, () => null).LMSTUDIO_API_TOKEN).toBeUndefined();
+		expect(buildQmdEnv({ PATH: "bin" }, () => "has space").LMSTUDIO_API_TOKEN).toBeUndefined();
+		expect(
+			buildQmdEnv({ PATH: "bin" }, () => {
+				throw new Error("keychain locked");
+			}).LMSTUDIO_API_TOKEN,
+		).toBeUndefined();
+	});
+});
+
+describe("qmd process tree cleanup", () => {
+	let scratchDir: string;
+	let previousPath: string | undefined;
+	const spawned: number[] = [];
+
+	/** A stand-in for @tobilu/qmd's bin/qmd launcher: starts a worker, then waits for it. */
+	function writeLauncher(options: { ignoreTerm: boolean }): string {
+		const bin = path.join(scratchDir, "bin");
+		fs.mkdirSync(bin, { recursive: true });
+		const pidFile = path.join(scratchDir, "worker.pid");
+		fs.writeFileSync(
+			path.join(bin, "qmd"),
+			[
+				"#!/bin/sh",
+				options.ignoreTerm ? "trap '' TERM" : "",
+				"/bin/sleep 60 &",
+				`echo $! > "${pidFile}"`,
+				"wait",
+			].join("\n"),
+			{ mode: 0o755 },
+		);
+		return pidFile;
+	}
+
+	function workerPid(pidFile: string): number {
+		try {
+			return Number(fs.readFileSync(pidFile, "utf-8").trim());
+		} catch {
+			return 0;
+		}
+	}
+
+	function isAlive(pid: number): boolean {
+		if (!pid) return false;
+		try {
+			process.kill(pid, 0);
+			return true;
+		} catch {
+			return false;
+		}
+	}
+
+	async function waitFor(check: () => boolean, ms = 3_000): Promise<boolean> {
+		const deadline = Date.now() + ms;
+		while (Date.now() < deadline) {
+			if (check()) return true;
+			await new Promise((resolve) => setTimeout(resolve, 25));
+		}
+		return check();
+	}
+
+	beforeEach(() => {
+		scratchDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-memory-qmd-tree-"));
+		previousPath = process.env.PATH;
+	});
+
+	afterEach(() => {
+		process.env.PATH = previousPath;
+		for (const pid of spawned) {
+			try {
+				process.kill(pid, "SIGKILL");
+			} catch {
+				// already gone
+			}
+		}
+		spawned.length = 0;
+		_resetExecFileForTest();
+		_setQmdKillGraceMsForTest(5_000);
+		fs.rmSync(scratchDir, { recursive: true, force: true });
+	});
+
+	test("a timed-out qmd call takes the launcher's worker with it", async () => {
+		const pidFile = writeLauncher({ ignoreTerm: false });
+		process.env.PATH = `${path.join(scratchDir, "bin")}:${previousPath ?? ""}`;
+
+		await expect(runQmdSearch("keyword", "x", 1, 500)).rejects.toThrow();
+
+		const worker = workerPid(pidFile);
+		spawned.push(worker);
+		expect(worker).toBeGreaterThan(0);
+		expect(await waitFor(() => !isAlive(worker))).toBe(true);
+	}, 15_000);
+
+	test("escalates to SIGKILL when the worker ignores SIGTERM", async () => {
+		const pidFile = writeLauncher({ ignoreTerm: true });
+		process.env.PATH = `${path.join(scratchDir, "bin")}:${previousPath ?? ""}`;
+		_setQmdKillGraceMsForTest(300);
+
+		await expect(runQmdSearch("keyword", "x", 1, 500)).rejects.toThrow();
+
+		const worker = workerPid(pidFile);
+		spawned.push(worker);
+		expect(worker).toBeGreaterThan(0);
+		expect(await waitFor(() => !isAlive(worker))).toBe(true);
+	}, 15_000);
+
+	test("session shutdown terminates a qmd call that is still running", async () => {
+		const pidFile = writeLauncher({ ignoreTerm: false });
+		process.env.PATH = `${path.join(scratchDir, "bin")}:${previousPath ?? ""}`;
+		const mockPi = createMockPi();
+		registerExtension(mockPi.pi as any);
+
+		const pending = runQmdSearch("keyword", "x", 1, 10_000).catch(() => undefined);
+		expect(await waitFor(() => workerPid(pidFile) > 0)).toBe(true);
+		const worker = workerPid(pidFile);
+		spawned.push(worker);
+
+		await mockPi.hooks.session_shutdown({ reason: "reload" }, createShutdownCtx());
+		await pending;
+
+		expect(await waitFor(() => !isAlive(worker))).toBe(true);
+	}, 15_000);
+
+	test("a command that exited counts as success when only a leftover worker holds its pipes", async () => {
+		const bin = path.join(scratchDir, "bin");
+		fs.mkdirSync(bin, { recursive: true });
+		const pidFile = path.join(scratchDir, "worker.pid");
+		fs.writeFileSync(
+			path.join(bin, "qmd"),
+			["#!/bin/sh", "/bin/sleep 60 &", `echo $! > "${pidFile}"`, "echo '[]'", "exit 0"].join("\n"),
+			{ mode: 0o755 },
+		);
+		process.env.PATH = `${bin}:${previousPath ?? ""}`;
+
+		const { results } = await runQmdSearch("keyword", "x", 1, 400);
+
+		const worker = workerPid(pidFile);
+		spawned.push(worker);
+		expect(results).toEqual([]);
+		expect(await waitFor(() => !isAlive(worker))).toBe(true);
+	}, 15_000);
 });
 
 describe("memory_search tool", () => {

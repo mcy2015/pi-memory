@@ -32,6 +32,23 @@ $ cat ~/.pi/agent/memory/MEMORY.md
 #preference [[package-manager]] Always use pnpm in this repo, never npm.
 ```
 
+## Fork notes (mcy2015)
+
+This fork differs from upstream in three ways, all in the name of running qmd
+without any local model (see [Semantic search without local qmd models](#semantic-search-without-local-qmd-models-fork)):
+
+- **`semantic` and `deep` no longer call qmd's local query-expansion and rerank
+  models.** They run typed query documents instead (`vec:` / `lex:` + `vec:`,
+  `--no-rerank`), which is the only form that works with qmd's remote
+  embeddings. `PI_MEMORY_QMD_LOCAL_MODELS=1` restores upstream behavior.
+- **The LM Studio API token in the macOS keychain reaches qmd.** qmd reads remote
+  credentials from the environment only; qmd children now get
+  `LMSTUDIO_API_TOKEN` from the keychain item `lmstudio-api-token` when the
+  variable is not already set.
+- **Timed-out and abandoned qmd calls take their whole process tree with them.**
+  qmd runs in its own process group and gets SIGTERM, then SIGKILL; in-flight
+  calls are terminated on session shutdown.
+
 ## Installation
 
 ```bash
@@ -74,6 +91,47 @@ qmd embed
 
 Without qmd, the core tools still work fully — only `memory_search` and selective injection require it.
 
+### Semantic search without local qmd models (fork)
+
+Upstream's `semantic` mode is `qmd vsearch`, which always runs qmd's local
+query-expansion model first, and its `deep` mode is a free-text `qmd query`,
+which adds the local reranker. With neither model downloaded, qmd does not
+fail: it stalls on the download, and every stalled call is a process that
+outlives the session. This fork therefore runs both modes as typed query
+documents, which go straight to FTS and the vector index:
+
+| Mode | qmd invocation | Retrieval |
+|------|----------------|-----------|
+| `semantic` | `qmd query 'vec: <query>' --no-rerank` | Vectors only |
+| `deep` | `qmd query $'lex: <query>\nvec: <query>' --no-rerank` | BM25 + vectors, RRF fusion |
+
+That works with qmd's local GGUF embedding model and is the only form that works
+with qmd's **remote embeddings** (qmd >= 2.9.0), where the vectors come from an
+OpenAI-compatible `/v1/embeddings` server such as LM Studio and qmd itself
+loads no model at all. Point qmd's `models.embed` at the server and name the
+environment variable that holds the credential:
+
+```yaml
+# ~/.config/qmd/index.yml
+models:
+  embed: "http://localhost:1234/v1#text-embedding-qwen3-embedding-0.6b"
+  embedOptions:
+    apiKeyEnv: LMSTUDIO_API_TOKEN   # variable NAME; omit for a keyless server
+```
+
+Then rebuild the vectors once (`qmd embed -f`) — they are not portable across
+embedding models. On macOS, the token is read from the keychain item
+`lmstudio-api-token` (the one the `lmstudio` pi extension uses), so nothing has
+to be set in the environment pi is launched from:
+
+```bash
+security add-generic-password -a "$USER" -s lmstudio-api-token -w '<token>'
+```
+
+Line breaks in a query are collapsed, since every line of a query document has
+to be typed. To go back to qmd's expansion and rerank pipeline (local models
+downloaded), set `PI_MEMORY_QMD_LOCAL_MODELS=1`.
+
 ## Tools
 
 | Tool | Description |
@@ -91,8 +149,8 @@ Without qmd, the core tools still work fully — only `memory_search` and select
 | Mode | Speed | Method | Best for |
 |------|-------|--------|----------|
 | `keyword` | ~30ms | BM25 | Specific terms, dates, names, #tags, [[links]] |
-| `semantic` | ~2s | Vector search | Related concepts, different wording |
-| `deep` | ~10s | Hybrid + reranking | When other modes miss |
+| `semantic` | ~2s | Vector search (`vec:` query document) | Related concepts, different wording |
+| `deep` | ~3s | BM25 + vector search, RRF fusion (`lex:` + `vec:` query document) | When other modes miss |
 
 If the first search doesn't find what you need, try rephrasing or switching modes.
 
@@ -191,6 +249,7 @@ This ensures in-progress context survives compaction and is visible in the next 
 | `PI_MEMORY_SNAPSHOT` | `stable`, `refresh`, `per-turn` | `stable` | `stable` snapshots once at session start and never re-renders it (deletions append a correction); `refresh` also re-renders on long-term writes and day rollover; `per-turn` rebuilds every turn (legacy behavior) |
 | `PI_MEMORY_QMD_UPDATE` | `background`, `manual`, `off` | `background` | Controls automatic `qmd update` + `qmd embed` after writes |
 | `PI_MEMORY_QMD_SEARCH_TIMEOUT_MS` | positive integer (milliseconds) | `60000` | Sets the timeout for explicit `memory_search` qmd queries |
+| `PI_MEMORY_QMD_LOCAL_MODELS` | `1` | unset | Run `semantic`/`deep` through qmd's local query-expansion and rerank models (`vsearch` / free-text `query`) as upstream does. Off by default in this fork: both modes are typed query documents that need no local model (fork) |
 | `PI_MEMORY_EMBED_PROBE_TIMEOUT_MS` | positive integer (milliseconds) | `15000` | Sets the timeout for the `memory_status` embeddings readiness probe. Raise it on slower machines if the probe reports `unknown` |
 | `PI_MEMORY_NO_SEARCH` | `1` | unset | Disable selective injection in `per-turn` mode (no effect in `stable` mode) |
 | `PI_MEMORY_SUMMARIZE_TRANSITIONS` | `1`, `true`, `yes`, `on` | unset | Also write exit summaries during lifecycle transitions (`/reload`, `/new`, `/resume`, `/fork`). By default these transitions skip summaries for speed. |
@@ -211,6 +270,8 @@ Run the `memory_status` tool first — it reports most of these at a glance.
 | Collection `pi-memory` missing | Auto-setup didn't run (qmd installed mid-session) | Run any `memory_search` (auto-creates it) or `qmd collection add ~/.pi/agent/memory --name pi-memory` |
 | qmd works in the shell but not from pi on Windows | Broken `.cmd`/`.ps1` shims | The extension bypasses them by invoking qmd's JS entry with `node`; make sure the npm global `node_modules` dir is on `PATH` |
 | Memory isn't being injected after a write | The snapshot is taken once per session and deliberately not re-rendered | The write is visible in tool-call history; use `memory_read` / `memory_search` for the current state, or set `PI_MEMORY_SNAPSHOT=refresh` (costs a full prompt reprocess per write) |
+| `memory_search` fails with `Remote model credential unavailable` or `Invalid remote embedding response` | qmd is configured for remote embeddings and cannot use them | qmd reads the credential from the variable named by `models.embedOptions.apiKeyEnv`; on macOS this fork provides `LMSTUDIO_API_TOKEN` from the keychain item `lmstudio-api-token`. The server must echo the exact model id from the qmd URI in its response (fork) |
+| qmd processes stay behind after a session ends | Upstream only signaled qmd's launcher, which forwards nothing to the worker it starts | Fixed: qmd runs in its own process group; a timeout sends SIGTERM, then SIGKILL, to the whole group, and session shutdown terminates what is still running (fork) |
 
 ## Running tests
 
