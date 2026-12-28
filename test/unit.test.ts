@@ -13,6 +13,7 @@ import * as path from "node:path";
 
 import {
 	_clearEmbedInFlight,
+	_clearQmdStatusCaches,
 	_clearUpdateTimer,
 	_getEmbedInFlight,
 	_getUpdateTimer,
@@ -53,6 +54,7 @@ import {
 	scratchpadAdd,
 	scratchpadClearDone,
 	scratchpadToggle,
+	searchRelevantMemories,
 	serializeScratchpad,
 	shortSessionId,
 	todayStr,
@@ -1540,6 +1542,42 @@ describe("qmd process tree cleanup", () => {
 	}, 15_000);
 });
 
+describe("searchRelevantMemories", () => {
+	beforeEach(() => {
+		setupTmpDir();
+		_setQmdAvailable(true);
+		_clearQmdStatusCaches();
+	});
+
+	afterEach(() => {
+		_resetExecFileForTest();
+		_clearQmdStatusCaches();
+		cleanupTmpDir();
+	});
+
+	test("retries a zero-result keyword query as separate lex queries", async () => {
+		const calls: string[][] = [];
+		_setExecFileForTest(((_file: string, args: string[], _opts: any, cb: any) => {
+			calls.push([...args]);
+			if (args[0] === "collection") {
+				cb(null, JSON.stringify([{ name: "pi-memory" }]), "");
+			} else if (args[0] === "search") {
+				cb(null, "[]", "");
+			} else if (args[0] === "query") {
+				cb(null, JSON.stringify([{ file: "qmd://pi-memory/MEMORY.md", content: "auto fallback hit" }]), "");
+			} else {
+				cb(new Error(`unexpected qmd command: ${args.join(" ")}`), "", "");
+			}
+		}) as any);
+
+		const result = await searchRelevantMemories("工作站 显卡 内存 磁盘 RTX Strata 硬件配置");
+		expect(result).toContain("auto fallback hit");
+		const fallback = calls.find((args) => args[0] === "query");
+		expect(fallback).toBeDefined();
+		expect(fallback?.at(-1)).toContain("lex: 工作站");
+	});
+});
+
 describe("memory_search tool", () => {
 	let tools: Record<string, any>;
 
@@ -1551,7 +1589,11 @@ describe("memory_search tool", () => {
 		registerExtension(mockPi.pi as any);
 	});
 
-	afterEach(cleanupTmpDir);
+	afterEach(() => {
+		_resetExecFileForTest();
+		_clearQmdStatusCaches();
+		cleanupTmpDir();
+	});
 
 	test("registers with correct name", () => {
 		expect(tools.memory_search).toBeDefined();
@@ -1574,6 +1616,27 @@ describe("memory_search tool", () => {
 		} finally {
 			_resetExecFileForTest();
 		}
+	});
+
+	test("keyword search uses the fallback when the full query has no hits", async () => {
+		_setQmdAvailable(true);
+		_clearQmdStatusCaches();
+		_setExecFileForTest(((_file: string, args: string[], _opts: any, cb: any) => {
+			if (args[0] === "collection") {
+				cb(null, JSON.stringify([{ name: "pi-memory" }]), "");
+			} else if (args[0] === "search") {
+				cb(null, "[]", "");
+			} else if (args[0] === "query") {
+				cb(null, JSON.stringify([{ file: "qmd://pi-memory/MEMORY.md", content: "manual fallback hit" }]), "");
+			} else {
+				cb(new Error(`unexpected qmd command: ${args.join(" ")}`), "", "");
+			}
+		}) as any);
+
+		const result = await tools.memory_search.execute("c2", { query: "工作站 显卡", mode: "keyword" }, null, null, {});
+		expect(result.isError).toBeUndefined();
+		expect(result.content[0].text).toContain("manual fallback hit");
+		expect(result.details.count).toBe(1);
 	});
 
 	test("defaults mode to keyword and limit to 5", () => {

@@ -1454,17 +1454,11 @@ export async function searchRelevantMemories(prompt: string): Promise<string> {
 		.slice(0, 200);
 	if (!sanitized) return "";
 
-	let timer: ReturnType<typeof setTimeout> | undefined;
 	try {
 		const hasCollection = await checkCollection("pi-memory");
 		if (!hasCollection) return "";
 
-		const results = await Promise.race([
-			runQmdSearch("keyword", sanitized, 3),
-			new Promise<never>((_, reject) => {
-				timer = setTimeout(() => reject(new Error("timeout")), 3_000);
-			}),
-		]);
+		const results = await runQmdSearchWithFallback("keyword", sanitized, 3, 3_000);
 
 		if (!results || results.results.length === 0) return "";
 
@@ -1482,8 +1476,6 @@ export async function searchRelevantMemories(prompt: string): Promise<string> {
 		return snippets.join("\n\n---\n\n");
 	} catch {
 		return "";
-	} finally {
-		clearTimeout(timer);
 	}
 }
 
@@ -1579,16 +1571,7 @@ export function buildQmdSearchArgs(
 	return { subcommand: "query", args: ["query", "--no-rerank", ...output, document] };
 }
 
-export function runQmdSearch(
-	mode: "keyword" | "semantic" | "deep",
-	query: string,
-	limit: number,
-	timeoutOverrideMs?: number,
-): Promise<{ results: QmdSearchResult[]; stderr: string }> {
-	if (!query.trim()) return Promise.reject(new Error("empty query"));
-	const { args } = buildQmdSearchArgs(mode, query, limit, usesLocalQmdModels());
-	const timeoutMs = timeoutOverrideMs ?? getQmdSearchTimeoutMs();
-
+function runQmdSearchArgs(args: string[], timeoutMs: number): Promise<{ results: QmdSearchResult[]; stderr: string }> {
 	return new Promise((resolve, reject) => {
 		execFileFn("qmd", args, { timeout: timeoutMs }, (err, stdout, stderr) => {
 			if (err) {
@@ -1614,6 +1597,76 @@ export function runQmdSearch(
 			}
 		});
 	});
+}
+
+export function runQmdSearch(
+	mode: "keyword" | "semantic" | "deep",
+	query: string,
+	limit: number,
+	timeoutOverrideMs?: number,
+): Promise<{ results: QmdSearchResult[]; stderr: string }> {
+	if (!query.trim()) return Promise.reject(new Error("empty query"));
+	const { args } = buildQmdSearchArgs(mode, query, limit, usesLocalQmdModels());
+	const timeoutMs = timeoutOverrideMs ?? getQmdSearchTimeoutMs();
+	return runQmdSearchArgs(args, timeoutMs);
+}
+
+/** Build independent lexical queries for a zero-result keyword fallback. */
+function keywordFallbackDocument(query: string): string | null {
+	const terms: string[] = [];
+	let i = 0;
+	while (i < query.length) {
+		while (i < query.length && /\s/.test(query[i])) i++;
+		if (i >= query.length) break;
+		const negated = query[i] === "-";
+		if (negated) i++;
+		let term = "";
+		if (query[i] === '"') {
+			const start = ++i;
+			while (i < query.length && query[i] !== '"') i++;
+			term = query.slice(start, i);
+			if (query[i] === '"') i++;
+		} else {
+			const start = i;
+			while (i < query.length && !/\s/.test(query[i])) i++;
+			term = query.slice(start, i);
+		}
+		if (!negated && term.trim()) terms.push(term.trim());
+	}
+	const unique = [...new Set(terms)];
+	if (unique.length < 2) return null;
+	return unique
+		.slice(0, 8)
+		.map((term) => {
+			const escaped = term.replace(/"/g, '""');
+			return `lex: ${/\s/.test(term) ? `"${escaped}"` : escaped}`;
+		})
+		.join("\n");
+}
+
+/** Retry a failed keyword search as independent lexical queries, without embeddings. */
+export async function runQmdSearchWithFallback(
+	mode: "keyword" | "semantic" | "deep",
+	query: string,
+	limit: number,
+	timeoutOverrideMs?: number,
+): Promise<{ results: QmdSearchResult[]; stderr: string }> {
+	const timeoutMs = timeoutOverrideMs ?? getQmdSearchTimeoutMs();
+	const startedAt = Date.now();
+	const first = await runQmdSearch(mode, query, limit, timeoutMs);
+	if (mode !== "keyword" || first.results.length > 0) return first;
+	const document = keywordFallbackDocument(query);
+	if (!document) return first;
+	const remainingMs = Math.max(1, timeoutMs - (Date.now() - startedAt));
+	try {
+		return await runQmdSearchArgs(
+			["query", "--no-rerank", "--json", "-c", "pi-memory", "-n", String(limit), document],
+			remainingMs,
+		);
+	} catch {
+		// Older qmd versions may not support structured queries; keep the original result.
+		return first;
+	}
 }
 
 /**
@@ -2602,7 +2655,7 @@ export default function (pi: ExtensionAPI) {
 			const limit = clampSearchLimit(params.limit);
 
 			try {
-				const { results, stderr } = await runQmdSearch(mode, params.query, limit);
+				const { results, stderr } = await runQmdSearchWithFallback(mode, params.query, limit);
 				const needsEmbed = /need embeddings/i.test(stderr ?? "");
 				// Self-heal: any "need embeddings" warning (even with partial
 				// results) kicks off an incremental background embed.
